@@ -13,6 +13,7 @@ import {
 import { ImageController } from "../controllers/image.controller";
 import { ImageService } from "../services/image.service";
 import { MinioStorage } from "../storage/minio.storage";
+import { checkImageLimits } from "../middleware/image-limits";
 
 const router = Router();
 
@@ -32,10 +33,11 @@ const imageController = new ImageController(imageService);
 router.post(
   "/images",
   authenticate,                        // 1. Verify JWT → req.user
-  upload.single("file"),               // 2. Parse multipart form → req.file + req.body
-  validateBody(uploadImageSchema),     // 3. Validate ownerType + ownerId
-  authorize("user", "admin"),          // 4. Check role is allowed
-  imageController.upload               // 5. Process and store
+  upload.single("file"),               // 2. Parse multipart → req.file (10MB multer cap)
+  checkImageLimits,                    // 3. NEW: Check pixel dimensions (header only)
+  validateBody(uploadImageSchema),     // 4. Validate ownerType + ownerId
+  authorize("user", "admin"),          // 5. Check role
+  imageController.upload               // 6. Process and store
 );
 
 // ── GET /images/:id?w=320 ─────────────────────────────────

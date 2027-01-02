@@ -10,6 +10,8 @@ import { NotFoundError } from "../errors";
 
 // The variant widths we generate — covers mobile, tablet, desktop
 const VARIANT_WIDTHS = [320, 640, 1080] as const;
+const MAX_DIMENSION = 1920;     // No single side wider OR taller than 1920px
+const MAX_MEGAPIXELS = 4; 
 
 // Allowed REAL image types (checked via magic bytes, not client mimetype)
 const ALLOWED_TYPES = new Set([
@@ -180,10 +182,47 @@ export class ImageService {
     const originalWidth = metadata.width!;
     const originalHeight = metadata.height!;
 
-    logger.debug(
-      { width: originalWidth, height: originalHeight },
-      "Original dimensions"
-    );
+    logger.debug({ width: originalWidth, height: originalHeight },"Original dimensions");
+
+    let processBuffer = buffer;
+    let effectiveWidth = originalWidth;
+    let effectiveHeight = originalHeight;
+
+    // Check if ANY dimension exceeds the cap, or total pixels exceed megapixel limit
+    const totalMegapixels = (originalWidth * originalHeight) / 1_000_000;
+    const needsDownscale =originalWidth > MAX_DIMENSION ||originalHeight > MAX_DIMENSION ||
+                                                                totalMegapixels > MAX_MEGAPIXELS;
+
+    if (needsDownscale) {
+      logger.info(
+        { originalWidth, originalHeight, totalMegapixels: totalMegapixels.toFixed(2) },
+        "Image exceeds limits — downscaling source"
+      );
+
+      // sharp's .resize({ width, height, fit: "inside" }) shrinks the image
+      // so it fits WITHIN the box, keeping aspect ratio.
+      // A 320×8000 image → fit inside 1920×1920 → becomes 77×1920
+      // A 4000×3000 image → fit inside 1920×1920 → becomes 1920×1440
+      const downscaled = await sharp(buffer)
+        .resize({
+          width: MAX_DIMENSION,
+          height: MAX_DIMENSION,
+          fit: "inside",            // key: keeps aspect ratio, no cropping
+          withoutEnlargement: true, // don't upscale small images
+        })
+        .rotate()
+        .withMetadata({})
+        .toBuffer({ resolveWithObject: true });
+
+      processBuffer = downscaled.data;
+      effectiveWidth = downscaled.info.width;
+      effectiveHeight = downscaled.info.height;
+
+      logger.debug(
+        { newWidth: effectiveWidth, newHeight: effectiveHeight },
+        "Source downscaled"
+      );
+    }
 
     // Generate variant keys and buffers
     // Key format: {ownerType}/{ownerId}/{checksum}/{width}.webp
@@ -192,13 +231,13 @@ export class ImageService {
 
     for (const width of VARIANT_WIDTHS) {
       // Don't upscale — if original is 500px wide, skip the 1080 variant
-      if (width > originalWidth) {
+      if (width > effectiveWidth) {
         logger.debug({ width }, "Skipping variant (would upscale)");
         continue;
       }
 
       // Resize, strip EXIF, convert to WebP
-      const variantBuffer = await sharp(buffer)
+      const variantBuffer = await sharp(processBuffer)
         .resize(width)          // height auto-calculated to keep aspect ratio
         .rotate()               // auto-rotate based on EXIF orientation
         .withMetadata({})       // strip ALL metadata (EXIF, GPS, camera info)  
@@ -220,11 +259,41 @@ export class ImageService {
       );
     }
 
+
+    // ── Fallback: if original is smaller than all VARIANT_WIDTHS ────
+    // The image still needs at least one WebP variant stored.
+    // We keep the original dimensions (no upscaling) but still convert
+    // to WebP for consistent format and smaller file size.
+    if (Object.keys(variants).length === 0) {
+      logger.info(
+        { originalWidth },
+        "Image smaller than all variant widths — storing at original size"
+      );
+
+      const variantBuffer = await sharp(processBuffer)
+        .rotate()
+        .withMetadata({})
+        .webp({ quality: 80 })
+        .toBuffer();
+
+      const key = `${ownerType}/${ownerId}/${checksum}/${originalWidth}.webp`;
+      variants[String(originalWidth)] = key;
+
+      uploadPromises.push(
+        this.storage.put(key, variantBuffer, "image/webp")
+      );
+
+      logger.debug(
+        { width: originalWidth, size: variantBuffer.length, key },
+        "Original-size variant created"
+      );
+    }
+
     // ── Step 4: Blurhash ───────────────────────────────────────
     // Use a small version for speed (32px wide is plenty for a blur)
     let blurhashString: string | null = null;
     try {
-      const { data, info } = await sharp(buffer)
+      const { data, info } = await sharp(processBuffer)
         .resize(32)
         .ensureAlpha()         // blurhash needs RGBA
         .raw()                 // raw pixel data, not encoded
@@ -255,9 +324,9 @@ export class ImageService {
     const record = await imageRepository.create({
       checksum,
       mimeType: typeResult.mime,
-      width: originalWidth,
-      height: originalHeight,
-      size: buffer.length,
+      width: effectiveWidth,           // ← was originalWidth
+      height: effectiveHeight,         // ← was originalHeight
+      size: buffer.length,             // ← original upload size (for analytics)
       blurhash: blurhashString,
       ownerType,
       ownerId,

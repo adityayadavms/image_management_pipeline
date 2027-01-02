@@ -40,14 +40,11 @@ export type RetrieveImageParams = z.infer<typeof retrieveImageParamsSchema>;
 // Query params arrive as strings, so we validate the string value
 // Only allow widths that match our VARIANT_WIDTHS from image.service.ts
 // Using .refine() instead of .enum() — same pattern as ownerType above
-const VALID_WIDTHS = ["320", "640", "1080"];
 
 export const retrieveImageQuerySchema = z.object({
   w: z
     .string()
-    .refine((val) => VALID_WIDTHS.includes(val), {
-      message: "w must be one of: 320, 640, 1080",
-    })
+    .regex(/^\d+$/, "w must be a positive integer")
     .optional(),
 });
 
